@@ -227,7 +227,7 @@ $eqLogics = eqLogic::byType($plugin->getId());
 								</div-->
 
 									<div class="form-group">
-										<label class="col-sm-4 control-label">{{valeur}}<sub>(mired)</sub></label>
+										<label class="col-sm-4 control-label">{{Valeur}}<sub>(unité de la commande)</sub></label>
 										<div class="col-sm-6 input-group">
 											<span class="input-group-addon roundedLeft tippied">Min.</span>
 											<input type="number" class="eqLogicAttr form-control" data-l1key="configuration" data-l2key="minValue">
@@ -237,7 +237,7 @@ $eqLogics = eqLogic::byType($plugin->getId());
 									</div>
 
 									<div class="form-group">
-										<label class="col-sm-4 control-label">{{Valeur par défaut}}<sub>(mired)</sub></label>
+										<label class="col-sm-4 control-label">{{Valeur par défaut}}<sub>(unité de la commande)</sub></label>
 										<div class="col-sm-6 input-group">
 											<span class="input-group-addon roundedLeft tippied">Min.</span>
 											<input type="number" disabled class="eqLogicAttr form-control" data-l1key="configuration" data-l2key="minValueDefault">
@@ -320,7 +320,7 @@ $eqLogics = eqLogic::byType($plugin->getId());
 								</div>
 
 								<div class="form-group">
-									<label class="col-sm-4 control-label">{{valeur}}<sub>(mired)</sub></label>
+									<label class="col-sm-4 control-label">{{Valeur}}<sub>(unité de la commande)</sub></label>
 									<div class="col-sm-6 input-group">
 										<span class="input-group-addon roundedLeft tippied">Min.</span>
 										<input type="number" class="eqLogicAttr form-control" data-l1key="configuration" data-l2key="minBrightnessValue">
@@ -330,7 +330,7 @@ $eqLogics = eqLogic::byType($plugin->getId());
 								</div>
 
 								<div class="form-group">
-									<label class="col-sm-4 control-label">{{Valeur par défaut}}</label>
+									<label class="col-sm-4 control-label">{{Valeur par défaut}}<sub>(unité de la commande)</sub></label>
 									<div class="col-sm-6 input-group">
 										<span class="input-group-addon roundedLeft tippied">Min.</span>
 										<input type="number" disabled class="eqLogicAttr form-control" data-l1key="configuration" data-l2key="minBrightnessValueDefault">
@@ -356,7 +356,7 @@ $eqLogics = eqLogic::byType($plugin->getId());
 								<div class="form-group">
 									<label class="col-sm-4 control-label">Durée matin<sub>(min)</sub></label>
 									<div class="col-sm-2">
-										<input class="eqLogicAttr form-control input-sm" data-l1key="configuration" data-l2key="morningDuration" value="60">
+										<input type="number" min="0" max="1440" step="1" class="eqLogicAttr form-control input-sm" data-l1key="configuration" data-l2key="morningDuration" value="60">
 									</div>
 								</div>
 
@@ -377,7 +377,7 @@ $eqLogics = eqLogic::byType($plugin->getId());
 								<div class="form-group">
 									<label class="col-sm-4 control-label">Durée soir<sub>(min)</sub></label>
 									<div class="col-sm-2">
-										<input class="eqLogicAttr form-control input-sm" data-l1key="configuration" data-l2key="eveningDuration" value="60">
+										<input type="number" min="0" max="1440" step="1" class="eqLogicAttr form-control input-sm" data-l1key="configuration" data-l2key="eveningDuration" value="60">
 									</div>
 								</div>
 
