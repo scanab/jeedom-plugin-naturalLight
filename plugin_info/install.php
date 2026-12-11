@@ -23,6 +23,18 @@ function naturalLight_install() {
 
 // Fonction exécutée automatiquement après la mise à jour du plugin
 function naturalLight_update() {
+    foreach (eqLogic::byType('naturalLight') as $eqLogic) {
+        $legacyCondition = $eqLogic->getConfiguration('condition');
+        $temperatureCondition = $eqLogic->getConfiguration('temperatureCondition');
+        if ($temperatureCondition == '' && trim((string)$legacyCondition) != '') {
+            $eqLogic->setConfiguration('temperatureCondition', $legacyCondition);
+        }
+        if (trim((string)$legacyCondition) != '') {
+            $eqLogic->setConfiguration('condition', null);
+            $eqLogic->save();
+        }
+    }
+
 }
 
 // Fonction exécutée automatiquement après la suppression du plugin

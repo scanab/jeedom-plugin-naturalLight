@@ -27,6 +27,8 @@ if (!function_exists('str_contains')) {
   }
 }
 
+class NaturalLightException extends Exception {}
+
 class naturalLight extends eqLogic
 {
   /*     * *************************Attributs****************************** */
@@ -36,18 +38,44 @@ class naturalLight extends eqLogic
   /*
   * Fonction exécutée automatiquement toutes les minutes par Jeedom
   */
-  public static function cron()
-  {
+  public static function cron(): void {
     log::add(__CLASS__, 'info', '*** ' . __FUNCTION__ . ' ***');
 
-    // Calculer Sun elevation
-    $sunElevation = naturalLight::computeSunElevation();
-    $temp_color = naturalLight::computeTempColorBySunElevation($sunElevation);
+    $eqLogics = eqLogic::byType(__CLASS__, true);
+    $sunElevation = null;
+    $temp_color = null;
+    $sunCalculationAttempted = false;
+    $needsSun = false;
+    foreach ($eqLogics as $eqlogic) {
+      if (!$eqlogic instanceof naturalLight || $eqlogic->getIsEnable() != 1) {
+        continue;
+      }
+      $sunCommand = $eqlogic->getCmd(null, 'sun_elevation');
+      if (
+        ($eqlogic->getConfiguration('temperature_enable') &&
+          (!$eqlogic->getConfiguration('temperature_auto_disable', 0) || !$eqlogic->isTemperatureAutoDisabled())) ||
+        (is_object($sunCommand) && $sunCommand->getIsHistorized())
+      ) {
+        $needsSun = true;
+        break;
+      }
+    }
+    if ($needsSun) {
+      $sunCalculationAttempted = true;
+      try {
+        $sunElevation = self::computeSunElevation();
+        $temp_color = self::computeTempColorBySunElevation($sunElevation);
+      } catch (Throwable $ex) {
+        log::add(__CLASS__, 'error', 'Impossible de calculer la position du soleil : ' . $ex->getMessage());
+      }
+    }
 
-    foreach (eqLogic::byType(__CLASS__, true) as $eqlogic) {
+    foreach ($eqLogics as $eqlogic) {
       if ($eqlogic->getIsEnable() == 1) {
         log::add(__CLASS__, 'info', ' > cron sur ' . $eqlogic->getHumanName());
-        $eqlogic->computeLamp($sunElevation, $temp_color);
+        if ($eqlogic instanceof naturalLight) {
+          $eqlogic->computeLamp($sunElevation, $temp_color, false, $sunCalculationAttempted);
+        }
       }
     }
   }
@@ -55,60 +83,186 @@ class naturalLight extends eqLogic
   /**
    * Fonction appelée par Listener
    */
-  public static function pullRefresh($_option)
-  {
-    log::add(__CLASS__, 'info', '*** ' . __FUNCTION__ . ' ***');
-
+  public static function pullRefresh($_option): void {
     $eqLogic = self::byId($_option['id']);
-    if (is_object($eqLogic) && $eqLogic->getIsEnable() == 1) {
+    if (is_object($eqLogic) && $eqLogic instanceof naturalLight && $eqLogic->getIsEnable() == 1) {
       log::add(__CLASS__, 'info', ' > pullRefresh action sur : ' . $eqLogic->getHumanName());
 
       $lamp_state = $eqLogic->getLampState();
       if ($lamp_state) {
         $eqLogic->computeLamp();
+      } else {
+        $autoDisableBrightnessCmd = $eqLogic->getBrightnessAutoDisableCmd(false);
+        if (is_object($autoDisableBrightnessCmd)) {
+          $autoDisableBrightnessCmd->event(1);
+        }
+        $autoDisableTemperatureCmd = $eqLogic->getTemperatureAutoDisableCmd(false);
+        if (is_object($autoDisableTemperatureCmd)) {
+          $autoDisableTemperatureCmd->event(1);
+        }
       }
     }
   }
 
+  public static function enableBrightnessAuto($_option): void {
+    $eqLogic = self::byId($_option['id']);
+    if (is_object($eqLogic) && $eqLogic instanceof naturalLight && $eqLogic->getIsEnable() == 1 && $eqLogic->getLampState()) {
+      if ($eqLogic->isBrightnessAutoDisabled()) {
+        return;
+      }
+      log::add(__CLASS__, 'info', ' > enableBrightnessAuto action sur : ' . $eqLogic->getHumanName());
+
+      $currentValue = $eqLogic->getBrightnessStateInfoCmd()->execCmd();
+      $calculatedValue = $eqLogic->getNaturalLightCmd('brightness')->execCmd();
+      log::add(__CLASS__, 'debug', '  currentValue=' . $currentValue . ' calculatedValue=' . $calculatedValue);
+      if (!$eqLogic->valuesMatch($currentValue, $calculatedValue)) {
+        $eqLogic->getBrightnessAutoDisableCmd()->event(0);
+      }
+    }
+  }
+  public static function enableTemperatureAuto($_option): void {
+    $eqLogic = self::byId($_option['id']);
+    if (is_object($eqLogic) && $eqLogic instanceof naturalLight && $eqLogic->getIsEnable() == 1 && $eqLogic->getLampState()) {
+      if ($eqLogic->isTemperatureAutoDisabled()) {
+        return;
+      }
+      log::add(__CLASS__, 'info', ' > enableTemperatureAuto action sur : ' . $eqLogic->getHumanName());
+
+      $currentValue = $eqLogic->getTemperatureStateInfoCmd()->execCmd();
+      $calculatedValue = $eqLogic->getNaturalLightCmd('temperature_color')->execCmd();
+      log::add(__CLASS__, 'debug', '  currentValue=' . $currentValue . ' calculatedValue=' . $calculatedValue);
+      if (!$eqLogic->valuesMatch($currentValue, $calculatedValue)) {
+        $eqLogic->getTemperatureAutoDisableCmd()->event(0);
+      }
+    }
+  }
+
+  private function valuesMatch($actual, $expected): bool {
+    if (is_numeric($actual) && is_numeric($expected)) {
+      // Some lamp feedback rounds its value by one step.
+      return abs((float)$actual - (float)$expected) <= 1;
+    }
+    if (!is_scalar($actual) || !is_scalar($expected)) {
+      return false;
+    }
+    return (string)$actual === (string)$expected;
+  }
+
   /*     * *********************Méthodes d'instance************************* */
 
+  private function getTemperatureStateInfoCmd($throwEx = true) {
+    $cmdTemperatureColor = $this->getCmdFromConfiguration('temperature_color', $throwEx);
+    if (!is_object($cmdTemperatureColor)) {
+      return null;
+    }
+    $cmdTemperatureColorInfo = $cmdTemperatureColor->getCmdValue();
+    if ($throwEx && (!is_object($cmdTemperatureColorInfo) || $cmdTemperatureColorInfo->getType() != 'info')) {
+      throw new NaturalLightException("temperature_color_info non renseigné");
+    }
+    return $cmdTemperatureColorInfo;
+  }
+
+  private function getBrightnessStateInfoCmd($throwEx = true) {
+    $cmdBrightness = $this->getCmdFromConfiguration('brightness', $throwEx);
+    if (!is_object($cmdBrightness)) {
+      return null;
+    }
+    $cmdBrightnessInfo = $cmdBrightness->getCmdValue();
+    if ($throwEx && (!is_object($cmdBrightnessInfo) || $cmdBrightnessInfo->getType() != 'info')) {
+      throw new NaturalLightException("brightness_info non renseigné");
+    }
+    return $cmdBrightnessInfo;
+  }
+
+  private function getStateInfoCmd($throwEx = true) {
+    return $this->getCmdFromConfiguration('lamp_state', $throwEx);
+  }
+
+  private function getTemperatureAutoDisableCmd($throwEx = true) {
+    return $this->getNaturalLightCmd('temperature_auto', $throwEx);
+  }
+
+  private function getBrightnessAutoDisableCmd($throwEx = true) {
+    return $this->getNaturalLightCmd('brightness_auto', $throwEx);
+  }
+
+  private function getNaturalLightCmd(string $logicalId, bool $throwEx = true) {
+    $cmd = $this->getCmd(null, $logicalId);
+    if ($throwEx && !is_object($cmd)) {
+      throw new NaturalLightException("Cmd $logicalId absente");
+    }
+    return $cmd;
+  }
+
+  private function isTemperatureAutoDisabled(): bool {
+    try {
+      return !$this->getTemperatureAutoDisableCmd()->execCmd();
+    } catch (Throwable $ex) {
+      log::add(__CLASS__, 'error', 'État de la pause température indisponible : ' . $ex->getMessage());
+      return true;
+    }
+  }
+
+  private function isBrightnessAutoDisabled(): bool {
+    try {
+      return !$this->getBrightnessAutoDisableCmd()->execCmd();
+    } catch (Throwable $ex) {
+      log::add(__CLASS__, 'error', 'État de la pause luminosité indisponible : ' . $ex->getMessage());
+      return true;
+    }
+  }
+  
+  private function getCmdFromConfiguration(string $configurationKey = '', bool $throwEx = true) {
+    if ($configurationKey == null || $configurationKey == '') {
+      throw new NaturalLightException(__METHOD__ . " : La clé de configuration doit être renseignée");
+    }
+    $cmd_id = $this->getConfiguration($configurationKey);
+    $cmd_id = str_replace('#', '', $cmd_id);
+    $cmd = cmd::byId($cmd_id);
+    if ($throwEx && !is_object($cmd)) {
+      throw new NaturalLightException(__METHOD__ . " : La clé de configuration $configurationKey n'est pas ou mal renseignée");
+    }
+    return $cmd;
+  }
+  
   /**
    * @return listener
    */
-  private function getListener()
-  {
-    // log::add(__CLASS__, 'debug', 'getListener');
-
+  private function getStateListener() {
     return listener::byClassAndFunction(__CLASS__, 'pullRefresh', array('id' => $this->getId()));
   }
 
-  private function removeListener()
-  {
-    // log::add(__CLASS__, 'debug', 'remove Listener');
+  private function getBrightnessListener() {
+    return listener::byClassAndFunction(__CLASS__, 'enableBrightnessAuto', array('id' => $this->getId()));
+  }
 
-    $listener = $this->getListener();
+  private function getTemperatureListener() {
+    return listener::byClassAndFunction(__CLASS__, 'enableTemperatureAuto', array('id' => $this->getId()));
+  }
+
+  private function removeListeners(): void {
+    $listener = $this->getStateListener();
+    if (is_object($listener)) {
+      $listener->remove();
+    }
+    $listener = $this->getBrightnessListener();
+    if (is_object($listener)) {
+      $listener->remove();
+    }
+    $listener = $this->getTemperatureListener();
     if (is_object($listener)) {
       $listener->remove();
     }
   }
 
-  private function setListener()
-  {
-    // log::add(__CLASS__, 'debug', 'setListener');
-
+  private function setListeners(): void {
     if ($this->getIsEnable() == 0) {
-      $this->removeListener();
+      $this->removeListeners();
       return;
     }
 
-    $lamp_state = $this->getConfiguration('lamp_state');
-    $lamp_state = str_replace('#', '', $lamp_state);
-    $cmd = cmd::byId($lamp_state);
-    if (!is_object($cmd)) {
-      throw new Exception("lamp_state non renseigné");
-    }
-
-    $listener = $this->getListener();
+    $cmd = $this->getStateInfoCmd();
+    $listener = $this->getStateListener();
     if (!is_object($listener)) {
       $listener = new listener();
       $listener->setClass(__CLASS__);
@@ -117,12 +271,47 @@ class naturalLight extends eqLogic
     }
     $listener->emptyEvent();
     $listener->addEvent($cmd->getId());
-
     $listener->save();
+
+    $listener = $this->getTemperatureListener();
+    if (!$this->getConfiguration('temperature_enable') || $this->getConfiguration('temperature_auto_disable', 0) == 0) {
+      if (is_object($listener)) {
+        $listener->remove();
+      }
+    } else {
+      $cmd = $this->getTemperatureStateInfoCmd();
+      if (!is_object($listener)) {
+        $listener = new listener();
+        $listener->setClass(__CLASS__);
+        $listener->setFunction('enableTemperatureAuto');
+        $listener->setOption(array('id' => $this->getId()));
+      }
+      $listener->emptyEvent();
+      $listener->addEvent($cmd->getId());
+      $listener->save();
+    }
+
+    $listener = $this->getBrightnessListener();
+    if (!$this->getConfiguration('brightness_enable') || $this->getConfiguration('brightness_auto_disable', 0) == 0) {
+      if (is_object($listener)) {
+        $listener->remove();
+      }
+    } else {
+      $cmd = $this->getBrightnessStateInfoCmd();
+      if (!is_object($listener)) {
+        $listener = new listener();
+        $listener->setClass(__CLASS__);
+        $listener->setFunction('enableBrightnessAuto');
+        $listener->setOption(array('id' => $this->getId()));
+      }
+      $listener->emptyEvent();
+      $listener->addEvent($cmd->getId());
+      $listener->save();
+    }
   }
 
   // Fonction exécutée automatiquement avant la sauvegarde (création ou mise à jour) de l'équipement
-  public function preSave()
+  public function preSave(): void
   {
     log::add(__CLASS__, 'debug', '*** save ***');
     log::add(__CLASS__, 'info', 'save sur : ' . $this->getHumanName());
@@ -141,14 +330,14 @@ class naturalLight extends eqLogic
         log::add(__CLASS__, 'debug', '  Value=' . $this->getConfiguration('temperature_enable'));
       }
       $this->setMinMaxValueConfigurationTemperatureColor($cmdLampe);
-
-      // Récupération condition
-      $condition = $this->getConfiguration('condition');
-      if ($condition != '') {
-        $this->setConfiguration('temperatureCondition', $condition);
-      }
     }
     unset($cmdLampe);
+    if (
+      $this->getConfiguration('temperature_enable') &&
+      $this->getConfiguration('temperature_auto_disable', 0)
+    ) {
+      $this->getTemperatureStateInfoCmd();
+    }
 
     $cmdLampe = $this->getLampBrightnessCommand(true);
     if ($cmdLampe != null) {
@@ -177,10 +366,16 @@ class naturalLight extends eqLogic
       // Vérifier Heure matin < Heure soir
     }
     unset($cmdLampe);
+    if (
+      $this->getConfiguration('brightness_enable') &&
+      $this->getConfiguration('brightness_auto_disable', 0)
+    ) {
+      $this->getBrightnessStateInfoCmd();
+    }
   }
 
   // Fonction exécutée automatiquement après la sauvegarde (création ou mise à jour) de l'équipement
-  public function postSave()
+  public function postSave(): void
   {
     // log::add(__CLASS__, 'debug', 'fonction: ' . __FUNCTION__);
 
@@ -234,6 +429,21 @@ class naturalLight extends eqLogic
     $refresh->save();
     unset($refresh);
 
+    // resume automatic control
+    $resume = $this->getCmd(null, 'resume');
+    if (!is_object($resume)) {
+      $resume = new naturalLightCmd();
+      $resume->setLogicalId('resume');
+      $resume->setIsVisible(1);
+      $resume->setName(__('Reprendre l’automatisation', __FILE__));
+      $resume->setOrder(1);
+    }
+    $resume->setEqLogic_id($this->getId());
+    $resume->setType('action');
+    $resume->setSubType('other');
+    $resume->save();
+    unset($resume);
+
     // brightness
     $brightness = $this->getCmd(null, 'brightness');
     if (!is_object($brightness)) {
@@ -251,6 +461,54 @@ class naturalLight extends eqLogic
     $brightness->save();
     unset($brightness);
 
+    $autoDisableTemperatureCmd = $this->getTemperatureAutoDisableCmd(false);
+    if ($this->getConfiguration('temperature_auto_disable', 0) == 0) {
+      if (is_object($autoDisableTemperatureCmd)) {
+        $autoDisableTemperatureCmd->remove();
+      }
+    } else {
+      if (!is_object($autoDisableTemperatureCmd)) {
+        $autoDisableTemperatureCmd = new naturalLightCmd();
+        $autoDisableTemperatureCmd->setLogicalId('temperature_auto');
+        $autoDisableTemperatureCmd->setName(__('Temperature Auto', __FILE__));
+        $autoDisableTemperatureCmd->setIsVisible(1);
+        $autoDisableTemperatureCmd->setIsHistorized(0);
+      }
+      $autoDisableTemperatureCmd->setEqLogic_id($this->getId());
+      $autoDisableTemperatureCmd->setType('info');
+      $autoDisableTemperatureCmd->setSubType('binary');
+      $autoDisableTemperatureCmd->save();
+      $autoDisableValue = $autoDisableTemperatureCmd->execCmd();
+      if ($autoDisableValue === '' || $autoDisableValue === null) {
+        $autoDisableTemperatureCmd->event(1);
+      }
+    }
+    unset($autoDisableTemperatureCmd);
+
+    $autoDisableBrightnessCmd = $this->getBrightnessAutoDisableCmd(false);
+    if ($this->getConfiguration('brightness_auto_disable', 0) == 0) {
+      if (is_object($autoDisableBrightnessCmd)) {
+        $autoDisableBrightnessCmd->remove();
+      }
+    } else {
+      if (!is_object($autoDisableBrightnessCmd)) {
+        $autoDisableBrightnessCmd = new naturalLightCmd();
+        $autoDisableBrightnessCmd->setLogicalId('brightness_auto');
+        $autoDisableBrightnessCmd->setName(__('Brightness Auto', __FILE__));
+        $autoDisableBrightnessCmd->setIsVisible(1);
+        $autoDisableBrightnessCmd->setIsHistorized(0);
+      }
+      $autoDisableBrightnessCmd->setEqLogic_id($this->getId());
+      $autoDisableBrightnessCmd->setType('info');
+      $autoDisableBrightnessCmd->setSubType('binary');
+      $autoDisableBrightnessCmd->save();
+      $autoDisableValue = $autoDisableBrightnessCmd->execCmd();
+      if ($autoDisableValue === '' || $autoDisableValue === null) {
+        $autoDisableBrightnessCmd->event(1);
+      }
+    }
+    unset($autoDisableBrightnessCmd);
+
     // Vérification
     log::add(__CLASS__, 'debug', '  Vérification');
     $isValid = $this->checkAllConfiguration();
@@ -261,20 +519,25 @@ class naturalLight extends eqLogic
     // Listener ajouté sur la lampe, uniquement si elle est paramétrée
     $lamp_state = $this->getConfiguration('lamp_state');
     if (empty($lamp_state)) {
+      $this->removeListeners();
       return;
     }
 
-    $this->setListener();    
+    try {
+      $this->setListeners();
+    } catch (Throwable $ex) {
+      log::add(__CLASS__, 'error', 'Impossible de configurer les listeners : ' . $ex->getMessage());
+    }
   }
 
   // Fonction exécutée automatiquement avant la suppression de l'équipement
-  public function preRemove()
+  public function preRemove(): void
   {
-    $this->removeListener();
+    $this->removeListeners();
   }
 
   // Fonction exécutée automatiquement après la suppression de l'équipement
-  public function postRemove()
+  public function postRemove(): void
   {
   }
 
@@ -381,13 +644,13 @@ class naturalLight extends eqLogic
     if ($minValue == '') {
       array_push($messages, 'minValue non renseignée');
       $isValid = false;
-    } else if ( !is_numeric($minValue)){
+    } elseif ( !is_numeric($minValue)){
       array_push($messages, 'minValue doit être un nombre');
       $isValid = false;
-    } else if ($minValue < 0) {
+    } elseif ($minValue < 0) {
       array_push($messages, 'minValue doit être un nombre positif');
       $isValid = false;
-    } else if (isset($minValueDefault) &&
+    } elseif (isset($minValueDefault) &&
              is_numeric($minValueDefault) &&
              $minValue < $minValueDefault) {
       array_push($messages, 'minValue doit être un supérieure à la valeur minValueDefault');
@@ -400,13 +663,13 @@ class naturalLight extends eqLogic
     if ($maxValue == '') {
       array_push($messages, 'maxValue non renseignée');
       $isValid = false;
-    } else if ( !is_numeric($maxValue)){
+    } elseif ( !is_numeric($maxValue)){
       array_push($messages, 'maxValue doit être un nombre');
       $isValid = false;
-    } else if ($maxValue < 0) {
+    } elseif ($maxValue < 0) {
       array_push($messages, 'maxValue doit être un nombre positif');
       $isValid = false;
-    } else if (isset($maxValueDefault) &&
+    } elseif (isset($maxValueDefault) &&
               is_numeric($maxValueDefault) &&
               $maxValue > $maxValueDefault) {
       array_push($messages, 'maxValue doit être un inférieure à la valeur maxValueDefault');
@@ -469,13 +732,13 @@ class naturalLight extends eqLogic
     if ($minValue == '') {
       array_push($messages, 'minValue non renseignée');
       $isValid = false;
-    } else if ( !is_numeric($minValue)){
+    } elseif ( !is_numeric($minValue)){
       array_push($messages, 'minValue doit être un nombre');
       $isValid = false;
-    } else if ($minValue < 0) {
+    } elseif ($minValue < 0) {
       array_push($messages, 'minValue doit être un nombre positif');
       $isValid = false;
-    } else if (isset($minValueDefault) &&
+    } elseif (isset($minValueDefault) &&
              is_numeric($minValueDefault) &&
              $minValue < $minValueDefault) {
       array_push($messages, 'minValue doit être un supérieure à la valeur minValueDefault');
@@ -488,13 +751,13 @@ class naturalLight extends eqLogic
     if ($maxValue == '') {
       array_push($messages, 'maxValue non renseignée');
       $isValid = false;
-    } else if ( !is_numeric($maxValue)){
+    } elseif ( !is_numeric($maxValue)){
       array_push($messages, 'maxValue doit être un nombre');
       $isValid = false;
-    } else if ($maxValue < 0) {
+    } elseif ($maxValue < 0) {
       array_push($messages, 'maxValue doit être un nombre positif');
       $isValid = false;
-    } else if (isset($maxValueDefault) &&
+    } elseif (isset($maxValueDefault) &&
               is_numeric($maxValueDefault) &&
               $maxValue > $maxValueDefault) {
       array_push($messages, 'maxValue doit être un inférieure à la valeur maxValueDefault');
@@ -512,13 +775,13 @@ class naturalLight extends eqLogic
     if ($duration == '') {
       array_push($messages, 'durée matin doit être renseigné');
       $isValid = false;
-    } else if (!is_numeric($duration)) {
+    } elseif (!is_numeric($duration)) {
       array_push($messages, 'durée matin doit être un nombre');
       $isValid = false;
-    } else if ($duration < 0) {
+    } elseif ($duration < 0) {
       array_push($messages, 'durée matin doit être un nombre positif');
       $isValid = false;
-    } else if ($duration > 1440) {
+    } elseif ($duration > 1440) {
       array_push($messages, 'durée matin doit être un nombre raisonnable');
       $isValid = false;
     }
@@ -528,15 +791,24 @@ class naturalLight extends eqLogic
     if ($duration == '') {
       array_push($messages, 'durée soir doit être renseigné');
       $isValid = false;
-    } else if (!is_numeric($duration)) {
+    } elseif (!is_numeric($duration)) {
       array_push($messages, 'durée soir doit être un nombre');
       $isValid = false;
-    } else if ($duration < 0) {
+    } elseif ($duration < 0) {
       array_push($messages, 'durée soir doit être un nombre positif');
       $isValid = false;
-    } else if ($duration > 1440) {
+    } elseif ($duration > 1440) {
       array_push($messages, 'durée soir doit être un nombre raisonnable');
       $isValid = false;
+    }
+
+    if ($isValid) {
+      try {
+        $this->getBrightnessSchedule();
+      } catch (Throwable $ex) {
+        $messages[] = $ex->getMessage();
+        $isValid = false;
+      }
     }
 
     // Gestion des erreurs
@@ -546,137 +818,129 @@ class naturalLight extends eqLogic
     return $isValid;
   }
 
-  public function computeLamp(float $sunElevation = null, int $temp_color = null)
-  {
+  public function computeLamp(?float $sunElevation = null, ?int $temp_color = null, bool $force = false, bool $sunCalculationAttempted = false): void {
     log::add(__CLASS__, 'debug', 'fonction: ' . __FUNCTION__);
 
+    $cmdSunElevation = $this->getCmd(null, 'sun_elevation');
+    $cmdTempColor = $this->getCmd(null, 'temperature_color');
+    $cmdBrightness = $this->getCmd(null, 'brightness');
+    $lampStateKnown = true;
     try {
-      // Optimisation : Voir s'il faut calculer la couleur et l'élévation
-      $cmdSunElevation = $this->getCmd(null, 'sun_elevation');
-      // Récupérer les commandes de la lampe
-      $cmdTempColor = $this->getCmd(null, 'temperature_color');
-      $cmdBrightness = $this->getCmd(null, 'brightness');
       $cmdState = $this->getLampState();
+    } catch (Throwable $ex) {
+      log::add(__CLASS__, 'error', 'Impossible de lire l’état de la lampe : ' . $ex->getMessage());
+      $cmdState = false;
+      $lampStateKnown = false;
+    }
 
-      if (
-        !$cmdState &&
-        !$cmdSunElevation->getIsHistorized() &&
-        !$cmdBrightness->getIsHistorized() &&
-        !$cmdTempColor->getIsHistorized()
-      ) {
-        // Aucun interêt de faire des calculs
-        return;
+    $brightnessEnabled = (bool)$this->getConfiguration('brightness_enable');
+    $temperatureEnabled = (bool)$this->getConfiguration('temperature_enable');
+    $brightnessPaused = !$force &&
+      $this->getConfiguration('brightness_auto_disable', 0) &&
+      $this->isBrightnessAutoDisabled();
+    $temperaturePaused = !$force &&
+      $this->getConfiguration('temperature_auto_disable', 0) &&
+      $this->isTemperatureAutoDisabled();
+    if (
+      !$cmdState && $lampStateKnown &&
+      (!is_object($cmdSunElevation) || !$cmdSunElevation->getIsHistorized()) &&
+      (!is_object($cmdBrightness) || !$cmdBrightness->getIsHistorized()) &&
+      (!is_object($cmdTempColor) || !$cmdTempColor->getIsHistorized())
+    ) {
+      return;
+    }
+    $needsSunElevation = ($temperatureEnabled && !$temperaturePaused) ||
+      (is_object($cmdSunElevation) && $cmdSunElevation->getIsHistorized());
+
+    if ($needsSunElevation && $sunElevation === null && !$sunCalculationAttempted) {
+      try {
+        $sunElevation = self::computeSunElevation();
+      } catch (Throwable $ex) {
+        log::add(__CLASS__, 'error', 'Impossible de calculer la position du soleil : ' . $ex->getMessage());
       }
-
-      // // Calculer Sun elevation
-      if ($sunElevation == null) {
-        $sunElevation = $this->computeSunElevation();
+    }
+    if ($sunElevation !== null && is_object($cmdSunElevation)) {
+      try {
+        $cmdSunElevation->event($sunElevation);
+      } catch (Throwable $ex) {
+        log::add(__CLASS__, 'error', 'Impossible de mettre à jour l’élévation solaire : ' . $ex->getMessage());
       }
-      // set Sun Elevation value
-      $cmdSunElevation->event($sunElevation);
+    }
 
-      $activated = $this->getConfiguration('brightness_enable');
-      log::add(__CLASS__, 'debug', '  Brightness activation:' . $activated);
-      if ($activated == 0) {
-        log::add(__CLASS__, 'debug', '  Luminosité non activé indique arrêt');
-      } else {
-        // Calcul pour l'historique
+    if ($brightnessEnabled && (!$brightnessPaused || $force)) {
+      try {
         $brightness = $this->computeBrightness();
         $brightness = $this->computeBrightnessByLimit($brightness);
-        // set brightness
         $cmdBrightness->event($brightness);
 
-        // Gestion de la brightnessCondition
-        $condition = $this->getConfiguration('brightnessCondition');
-        $conditionResult = $this->evaluateCondition($condition);
-        if (!$conditionResult) {
-          log::add(__CLASS__, 'info', 'condition brightness indique arrêt');
-        } else {
-          // Lumière éteinte : on ne fait rien
-          if ($cmdState) {
-            log::add(__CLASS__, 'info', 'lampe allumée');            
-
-            // Executer brightness
+        if ($this->evaluateCondition($this->getConfiguration('brightnessCondition'))) {
+          if ($cmdState && $lampStateKnown) {
             $cmd = $this->getLampBrightnessCommand();
-
-            // set brightness value
-            // $cmd->execCmd($brightness);
-            $cmd->execCmd(array('slider' => $brightness, 'transition' => 300));
-          } else {
-            log::add(__CLASS__, 'info', 'lampe éteinte');
+            $feedback = $cmd->getCmdValue();
+            $currentValue = is_object($feedback) ? $feedback->execCmd() : null;
+            if ($force || !is_object($feedback) || !$this->valuesMatch($brightness, $currentValue)) {
+              log::add(__CLASS__, 'info', 'Envoie de la luminosité ' . $brightness . ' à la lampe');
+              $cmd->execCmd(json_encode(array('slider' => $brightness, 'transition' => 300)));
+            }
           }
-        }
-      }
-
-      if (
-        !$cmdState &&
-        !$cmdBrightness->getIsHistorized() &&
-        !$cmdTempColor->getIsHistorized()
-      ) {
-        // Aucun interêt de faire des calculs
-        return;
-      }
-
-      $activated = $this->getConfiguration('temperature_enable');
-      log::add(__CLASS__, 'debug', '  Temperature activation:' . $activated);
-      if ($activated == 0) {
-        log::add(__CLASS__, 'debug', '  Temperature non activé indique arrêt');
-      } else {
-        // Calcul pour l'historique
-
-        // Calcul de Température Couleur sur SunElevation
-        if ($temp_color == null) {
-          $temp_color = naturalLight::computeTempColorBySunElevation($sunElevation);
-        }
-        // Plugin Ikea en %
-        if ($this->getConfiguration('maxValueDefault') == 100) {
-          $temp_color = $this->computeTempColorForPercent($temp_color);
-        }
-
-        // Plugin inconnu en Kelvin
-        if (
-          $this->getConfiguration('minValueDefault') > 500 &&
-          $this->getConfiguration('maxValueDefault') > 500
-        ) {
-          $temp_color = $this->computeTempColorForKelvin($temp_color);
-        }
-
-        // Calcul de la température couleur gérable par l'équipement
-        $temp_color = $this->computeTempColorByLimit($temp_color);
-        log::add(__CLASS__, 'info', 'température couleur: ' . $temp_color);
-
-        // set temp_color value
-        $cmdTempColor->event($temp_color);
-      
-        // Gestion de la condition
-        $condition = $this->getConfiguration('condition');
-        $conditionResult = $this->evaluateCondition($condition);
-        if (!$conditionResult) {
-          log::add(__CLASS__, 'info', 'condition Température couleur indique arrêt');
         } else {
-          // Lumière éteinte : on ne fait rien
-          if ($cmdState) {
-            log::add(__CLASS__, 'info', 'lampe allumée');
-            $cmd = $this->getLampTemperatureCommand();
-            $cmd->execCmd(array('slider' => $temp_color, 'transition' => 300));
-          } else {
-            log::add(__CLASS__, 'info', 'lampe éteinte');
+          log::add(__CLASS__, 'info', "La condition de brightness n'est pas vérifiée");
+        }
+      } catch (Throwable $ex) {
+        log::add(__CLASS__, 'error', 'Erreur de gestion de la luminosité : ' . $ex->getMessage());
+      }
+    }
+
+    if (!$temperatureEnabled || ($temperaturePaused && !$force)) {
+      return;
+    }
+    if ($sunElevation === null) {
+      log::add(__CLASS__, 'error', 'La température de couleur ne peut pas être calculée sans position solaire valide');
+      return;
+    }
+
+    try {
+      if ($temp_color === null) {
+        $temp_color = self::computeTempColorBySunElevation($sunElevation);
+      }
+      if ($this->getConfiguration('maxValueDefault') == 100) {
+        $temp_color = $this->computeTempColorForPercent($temp_color);
+      }
+      if (
+        $this->getConfiguration('minValueDefault') > 500 &&
+        $this->getConfiguration('maxValueDefault') > 500
+      ) {
+        $temp_color = $this->computeTempColorForKelvin($temp_color);
+      }
+
+      $temp_color = $this->computeTempColorByLimit($temp_color);
+      $cmdTempColor->event($temp_color);
+
+      if ($this->evaluateCondition($this->getConfiguration('temperatureCondition'))) {
+        if ($cmdState && $lampStateKnown) {
+          $cmd = $this->getLampTemperatureCommand();
+          $feedback = $cmd->getCmdValue();
+          $currentValue = is_object($feedback) ? $feedback->execCmd() : null;
+          if ($force || !is_object($feedback) || !$this->valuesMatch($temp_color, $currentValue)) {
+            log::add(__CLASS__, 'info', 'Envoie de la température couleur ' . $temp_color . ' à la lampe');
+            $cmd->execCmd(json_encode(array('slider' => $temp_color, 'transition' => 300)));
           }
         }
+      } else {
+        log::add(__CLASS__, 'info', "La condition de température n'est pas vérifiée");
       }
-    } catch (Exception $ex) {
-      log::add(__CLASS__, 'error', ' erreur: ' . $ex->getMessage());
+    } catch (Throwable $ex) {
+      log::add(__CLASS__, 'error', 'Erreur de gestion de la température de couleur : ' . $ex->getMessage());
     }
   }
 
   /**
    * Initialisation minValue et maxValue 
-   * de Température Couleur
+   * de Température Couleur: void
    * en prenant les limites de la lampes
    * @param cmd Commande de la lampe pour Température Couleur
    */
-  private function setMinMaxValueConfigurationTemperatureColor(cmd $cmdLampe)
-  {
+  private function setMinMaxValueConfigurationTemperatureColor(cmd $cmdLampe): void {
     // log::add(__CLASS__, 'debug', 'fonction: ' . __FUNCTION__);
 
     if ($cmdLampe == null) {
@@ -711,8 +975,7 @@ class naturalLight extends eqLogic
    * en prenant les limites de la lampes
    * @param cmd Commande de la lampe pour Luminosité
    */
-  private function setMinMaxValueConfigurationBrightness(cmd $cmdLampe)
-  {
+  private function setMinMaxValueConfigurationBrightness(cmd $cmdLampe): void{
     //log::add(__CLASS__, 'debug', 'fonction: ' . __FUNCTION__);
 
     if ($cmdLampe == null) {
@@ -749,35 +1012,40 @@ class naturalLight extends eqLogic
    * Calculer la hauteur du soleil
    * @return {float} Hauteur du soleil
    */
-  private static function computeSunElevation(): float
-  {
+  private static function computeSunElevation(): float {
     log::add(__CLASS__, 'debug', 'fonction: ' . __FUNCTION__);
 
     $latitude = config::bykey('info::latitude');
     $longitude = config::bykey('info::longitude');
     $altitude = config::bykey('info::altitude');
 
-    if (!isset($latitude) || !isset($longitude) || !isset($altitude)) {
-      log::add(__CLASS__, 'error', ' latitude, longitude ou altitude non renseigné');
-      throw new Exception();
+    if ($altitude === '' || $altitude === null) {
+      $altitude = 0;
+    }
+    if (
+      !is_numeric($latitude) || !is_numeric($longitude) || !is_numeric($altitude) ||
+      (float)$latitude < -90 || (float)$latitude > 90 ||
+      (float)$longitude < -180 || (float)$longitude > 180
+    ) {
+      throw new NaturalLightException('Latitude, longitude ou altitude manquante ou invalide dans la configuration Jeedom');
     }
 
-    $SD = new SolarData\SolarData();
-    $SD->setObserverPosition($latitude, $longitude, $altitude);
-    $SD->setObserverDate(date('Y'), date('n'), date('j'));
-    $SD->setObserverTime(date('G'), date('i'), date('s'));
+    $solarData = new SolarData\SolarData();
+    $solarData->setObserverPosition($latitude, $longitude, $altitude);
+    $solarData->setObserverDate(date('Y'), date('n'), date('j'));
+    $solarData->setObserverTime(date('G'), date('i'), date('s'));
     //ARGS : difference in seconds between the Earth rotation time and the Terrestrial Time (TT)/
-    $SD->setDeltaTime(67);
-    $SD->setObserverTimezone(date('Z') / 3600);
+    $solarData->setDeltaTime(67);
+    $solarData->setObserverTimezone(date('Z') / 3600);
 
     /* ARGS : Observer mean pressure in Millibar */
-    $SD->setObserverAtmosphericPressure(820);
+    $solarData->setObserverAtmosphericPressure(820);
 
     /* ARGS : Observer mean temperature in Celsius */
-    $SD->setObserverAtmosphericTemperature(11.0);
+    $solarData->setObserverAtmosphericTemperature(11.0);
 
-    $SunPosition = $SD->calculate();
-    $sunElevation = floatval(round($SunPosition->e0°, 2));
+    $sunPosition = $solarData->calculate();
+    $sunElevation = floatval(round($sunPosition->e0°, 2));
     log::add(__CLASS__, 'debug', '  sunElevation :' . $sunElevation);
 
     return floatval($sunElevation);
@@ -790,8 +1058,7 @@ class naturalLight extends eqLogic
    * @param {int} $sunElevation Position du soleil en °
    * @return {int} Température de la couleur en mired
    */
-  private static function computeTempColorBySunElevation($sunElevation): int
-  {
+  private static function computeTempColorBySunElevation($sunElevation): int {
     log::add(__CLASS__, 'debug', 'fonction: ' . __FUNCTION__);
     
     $correctedSunElevation = $sunElevation;
@@ -805,7 +1072,7 @@ class naturalLight extends eqLogic
 
     // Calcul de la température couleur
     $temp_color = intval(1000000 / (4791.67 - 3290.66 / (1 + 0.222 * $correctedSunElevation ** 0.81)));
-    log::add(__CLASS__, 'debug', '  temp_color calculé SunPosition: ' . $temp_color);
+    log::add(__CLASS__, 'debug', '  temp_color calculé sunPosition: ' . $temp_color);
 
     return $temp_color;
   }
@@ -815,8 +1082,7 @@ class naturalLight extends eqLogic
    * @param temp_color Température couleur en mired
    * @return Température couleur en pourcentage
    */
-  private function computeTempColorForPercent($temp_color): int
-  {
+  private function computeTempColorForPercent(int $temp_color): int {
     log::add(__CLASS__, 'debug', '  gestion en pourcentage');
 
     // plugin gérant la notion de pourcentage
@@ -838,8 +1104,7 @@ class naturalLight extends eqLogic
    * @param temp_color Température couleur en Kelvin
    * @return Température couleur en Kelvin
    */
-  private function computeTempColorForKelvin($temp_color): int
-  {
+  private function computeTempColorForKelvin(int $temp_color): int {
     log::add(__CLASS__, 'debug', '  gestion en Kelvin');
 
     $temp_color = intval(1000000 / $temp_color);
@@ -848,8 +1113,7 @@ class naturalLight extends eqLogic
     return $temp_color;
   }
 
-  private function computeTempColorByLimit($temp_color): int
-  {
+  private function computeTempColorByLimit($temp_color): int {
     // Recherche de la configuration
     $minValue = $this->getConfiguration('minValue');
     $maxValue = $this->getConfiguration('maxValue');
@@ -871,123 +1135,134 @@ class naturalLight extends eqLogic
    * @param condition Condition à évaluer
    * @return True si la condition est vide ou valide, false sinon
    */
-  private function evaluateCondition($condition): bool
-  {
+  private function evaluateCondition($condition): bool {
     log::add(__CLASS__, 'debug', '  condition : ' . $condition);
-    $conditionResult = true;
-    if ($condition != '') {
-      // Evaluation
-      $conditionResult = jeedom::evaluateExpression($condition);
-      log::add(__CLASS__, 'debug', '  condition result : ' . ($conditionResult ? "true" : "false"));
-    } else {
+    if ($condition == '') {
       log::add(__CLASS__, 'info', 'pas de condition');
+      return true;
     }
 
-    return $conditionResult;
+    try {
+      $conditionResult = jeedom::evaluateExpression($condition);
+      if (is_bool($conditionResult)) {
+        return $conditionResult;
+      }
+      if (is_numeric($conditionResult)) {
+        return (float)$conditionResult !== 0.0;
+      }
+      if (is_string($conditionResult)) {
+        $normalized = strtolower(trim($conditionResult));
+        if (in_array($normalized, array('true', 'false'), true)) {
+          return $normalized === 'true';
+        }
+      }
+      log::add(__CLASS__, 'warning', 'Condition invalide, automatisme ignoré : ' . $condition);
+    } catch (Throwable $ex) {
+      log::add(__CLASS__, 'warning', 'Impossible d’évaluer la condition, automatisme ignoré : ' . $ex->getMessage());
+    }
+    return false;
+  }
+
+  private function getScheduleMinute($value, string $label): int {
+    $value = trim((string)$value);
+    if (str_contains($value, '#')) {
+      $value = jeedom::evaluateExpression($value);
+      if (!is_scalar($value)) {
+        throw new NaturalLightException("Heure $label invalide");
+      }
+      $value = trim((string)$value);
+    }
+
+    if (preg_match('/^\d{3,4}$/', $value)) {
+      $value = str_pad($value, 4, '0', STR_PAD_LEFT);
+      $value = substr($value, 0, 2) . ':' . substr($value, 2, 2);
+    }
+    if (!preg_match('/^([01]?\d|2[0-3]):([0-5]\d)$/', $value, $matches)) {
+      throw new NaturalLightException("Heure $label invalide : $value (format attendu HH:MM)");
+    }
+    return ((int)$matches[1] * 60) + (int)$matches[2];
+  }
+
+  private function getScheduleDuration($value, string $label): int {
+    if (!is_numeric($value) || (float)$value < 0 || (float)$value > 1440 || floor((float)$value) != (float)$value) {
+      throw new NaturalLightException("Durée $label invalide : saisir un nombre entier de 0 à 1440 minutes");
+    }
+    return (int)$value;
+  }
+
+  private function getBrightnessSchedule(): array {
+    $morningMinute = $this->getScheduleMinute($this->getConfiguration('morningHour'), 'du matin');
+    $morningDuration = $this->getScheduleDuration($this->getConfiguration('morningDuration'), 'du matin');
+    $eveningMinute = $this->getScheduleMinute($this->getConfiguration('eveningHour'), 'du soir');
+    $eveningDuration = $this->getScheduleDuration($this->getConfiguration('eveningDuration'), 'du soir');
+
+    if ($morningMinute >= $eveningMinute) {
+      throw new NaturalLightException('L’heure du matin doit précéder l’heure du soir');
+    }
+    if ($morningDuration > $eveningMinute - $morningMinute) {
+      throw new NaturalLightException('La transition du matin chevauche l’heure du soir');
+    }
+    if ($eveningDuration > ($morningMinute + 1440) - $eveningMinute) {
+      throw new NaturalLightException('La transition du soir chevauche la transition du matin');
+    }
+
+    return array($morningMinute, $morningDuration, $eveningMinute, $eveningDuration);
   }
 
   /**
    * Calculer Luminosité selon la période de la journée
    */
-  private function computeBrightness(): int
+  private function computeBrightness(?int $now = null): int
   {
     log::add(__CLASS__, 'debug', 'fonction: ' . __FUNCTION__);
-    
-    // Initialisation Timestamp
+
+    $previousTimezone = date_default_timezone_get();
     try {
-      $configs = config::byKeys(array('timezone', 'log::level'));
-      if (isset($configs['timezone'])) {
+      $configs = config::byKeys(array('timezone'));
+      if (isset($configs['timezone']) && $configs['timezone'] != '') {
         date_default_timezone_set($configs['timezone']);
       }
-    } catch (Exception $e) {
-    } catch (Error $e) {
-    }
+      list($morningMinute, $morningDuration, $eveningMinute, $eveningDuration) = $this->getBrightnessSchedule();
+      $minBrightness = (int)$this->getConfiguration('minBrightnessValue');
+      $maxBrightness = (int)$this->getConfiguration('maxBrightnessValue');
+      $now = $now ?? time();
+      $today = date('Y-m-d', $now);
+      $todayMorningTime = strtotime($today . ' ' . sprintf('%02d:%02d', intdiv($morningMinute, 60), $morningMinute % 60));
+      $todayEveningTime = strtotime($today . ' ' . sprintf('%02d:%02d', intdiv($eveningMinute, 60), $eveningMinute % 60));
+      $morningEndTime = strtotime('+' . $morningDuration . ' minutes', $todayMorningTime);
 
-    $brightness = 0;
+      if ($morningDuration > 0 && $now >= $todayMorningTime && $now < $morningEndTime) {
+        $progress = ($now - $todayMorningTime) / ($morningDuration * 60);
+        $brightness = (int)floor($minBrightness + ($maxBrightness - $minBrightness) * $progress);
+      } else {
+        if ($eveningDuration > 0) {
+          $yesterday = date('Y-m-d', strtotime('-1 day', $todayEveningTime));
+          foreach (array($today, $yesterday) as $day) {
+            $eveningTime = strtotime($day . ' ' . sprintf('%02d:%02d', intdiv($eveningMinute, 60), $eveningMinute % 60));
+            $eveningEndTime = strtotime('+' . $eveningDuration . ' minutes', $eveningTime);
+            if ($now >= $eveningTime && $now < $eveningEndTime) {
+              $progress = ($eveningEndTime - $now) / ($eveningDuration * 60);
+              $brightness = (int)floor($minBrightness + ($maxBrightness - $minBrightness) * $progress);
+              log::add(__CLASS__, 'debug', '  période: soirée');
+              log::add(__CLASS__, 'debug', '  brightness: ' . $brightness);
+              return $brightness;
+            }
+          }
+        }
 
-    // get configuration
-    $morningHour = $this->getConfiguration('morningHour');
-    $morningDuration = $this->getConfiguration('morningDuration');
-    $eveningHour = $this->getConfiguration('eveningHour');
-    $eveningDuration = $this->getConfiguration('eveningDuration');
-
-    $minBrightness = $this->getconfiguration('minBrightnessValue');
-    $maxBrightness = $this->getconfiguration('maxBrightnessValue');
-
-    // Evaluation horaire
-    if (str_contains($morningHour, '#')) {
-      log::add(__CLASS__, 'debug', '  morningHour avant :' . $morningHour);
-      $morningHour = jeedom::evaluateExpression($morningHour);
-      log::add(__CLASS__, 'debug', '  morningHour apres :' . $morningHour);
-      if (is_numeric($morningHour) && strlen($morningHour) >= 3 && strlen($morningHour) <= 4) {
-        // Ajout de ':' dans l'heure
-        $pos = strlen($morningHour)-2;
-        $morningHour = substr_replace($morningHour, ':', $pos, 0);
-        log::add(__CLASS__, 'debug', '  morningHour ajout :' . $morningHour);
+        $brightness = $now >= $morningEndTime && $now < $todayEveningTime
+          ? $maxBrightness
+          : $minBrightness;
       }
+
+      log::add(__CLASS__, 'debug', '  brightness: ' . $brightness);
+      return $brightness;
+    } finally {
+      date_default_timezone_set($previousTimezone);
     }
-    if (str_contains($eveningHour, '#')) {
-      log::add(__CLASS__, 'debug', '  eveningHour avant :' . $eveningHour);
-      $eveningHour = jeedom::evaluateExpression($eveningHour);
-      log::add(__CLASS__, 'debug', '  eveningHour apres :' . $eveningHour);
-      if (is_numeric($eveningHour) && strlen($eveningHour) >= 3 && strlen($eveningHour) <= 4) {
-        // Ajout de ':' dans l'heure
-        $pos = strlen($eveningHour)-2;
-        $eveningHour = substr_replace($eveningHour, ':', $pos, 0);
-        log::add(__CLASS__, 'debug', '  eveningHour ajout :' . $eveningHour);
-      }
-    }
-
-    // calcul
-    $todayMorningTime = strtotime('today ' . $morningHour . ':00');
-    $todayMorningEndTime = strtotime('+' . $morningDuration . 'minutes', $todayMorningTime);
-    $todayEveningTime = strtotime('today ' . $eveningHour . ':00');
-    $todayEveningEndTime = strtotime('+' . $eveningDuration . 'minutes', $todayEveningTime);
-    $tomorrowMorningTime = strtotime('tomorrow ' . $morningHour . ':00');
-    $now = time();
-
-    // Log pour debug
-    log::add(__CLASS__, 'debug', '  todayMorningTime :' . date("Y-m-d H:i", $todayMorningTime) . ' (' . $todayMorningTime . ')');
-    log::add(__CLASS__, 'debug', '  todayMorningEndTime :' . date("Y-m-d H:i", $todayMorningEndTime) . ' (' . $todayMorningEndTime . ')');
-    log::add(__CLASS__, 'debug', '  todayEveningTime :' . date("Y-m-d H:i", $todayEveningTime) . ' (' . $todayEveningTime . ')');
-    log::add(__CLASS__, 'debug', '  todayEveningEndTime :' . date("Y-m-d H:i", $todayEveningEndTime) . ' (' . $todayEveningEndTime . ')');
-    log::add(__CLASS__, 'debug', '  tomorrowMorningTime :' . date("Y-m-d H:i", $tomorrowMorningTime) . ' (' . $tomorrowMorningTime . ')');
-    log::add(__CLASS__, 'debug', '  now :' . $now);
-
-    // calcul Brightness
-    if ($now > $todayMorningEndTime && $now < $todayEveningTime) {
-      // jour
-      log::add(__CLASS__, 'debug', '  période: jour');
-
-      $brightness = $maxBrightness;
-    } else if ($now < $todayMorningTime || $now > $todayEveningEndTime) {
-      // nuit
-      log::add(__CLASS__, 'debug', '  période: nuit');
-
-      $brightness = $minBrightness;
-    } else if ($now >= $todayMorningTime && $now <= $todayMorningEndTime) {
-      // matinée
-      log::add(__CLASS__, 'debug', '  période: matinée');
-      $brightness = intval(($now - $todayMorningTime)
-        * ($maxBrightness - $minBrightness)
-        / ($morningDuration * 60))
-        + intval($minBrightness);
-    } else if ($now >= $todayEveningTime && $now <= $todayEveningEndTime) {
-      // soirée
-      log::add(__CLASS__, 'debug', '  période: soirée');
-      $brightness = intval(($todayEveningEndTime - $now)
-        * ($maxBrightness - $minBrightness)
-        / ($eveningDuration * 60))
-        + intval($minBrightness);
-    }
-
-    log::add(__CLASS__, 'debug', '  brightness: ' . $brightness);
-
-    return $brightness;
   }
 
-  private function computeBrightnessByLimit($brightness): int
-  {
+  private function computeBrightnessByLimit($brightness): int {
     log::add(__CLASS__, 'debug', 'fonction: ' . __FUNCTION__);
     
     // Recherche de la configuration
@@ -1021,7 +1296,7 @@ class naturalLight extends eqLogic
       $cmd = cmd::byId($temperature_color);
       if ($cmd == null) {
         log::add(__CLASS__, 'error', '  Mauvaise temperature_color :' . $temperature_color);
-        throw new Exception('Mauvaise temperature_color');
+        throw new NaturalLightException('Mauvaise temperature_color');
       } else {
         log::add(__CLASS__, 'info', 'lampe: ' . $cmd->getEqLogic()->getHumanName() . '[' . $cmd->getName() . ']');
 
@@ -1030,13 +1305,13 @@ class naturalLight extends eqLogic
         if ($genericType != 'LIGHT_SET_COLOR_TEMP') {
           log::add(__CLASS__, 'debug', '  getGenericType: ' . $genericType);
           log::add(__CLASS__, 'warning', '  Mauvais type générique pour la commande : temperature_color');
-          // throw new Exception('Mauvaise commande pour la lampe : temperature_color');
+          // throw new NaturalLightException('Mauvaise commande pour la lampe : temperature_color');
         }
       }
     } else {
       if (!$initialisation) {
         log::add(__CLASS__, 'error', '  temperature_color non renseigné');
-        throw new Exception('temperature_color non renseigné');
+        throw new NaturalLightException('temperature_color non renseigné');
       }
     }
 
@@ -1046,8 +1321,7 @@ class naturalLight extends eqLogic
   /**
    * Récupérer la commande lié à la température couleur de la lampe
    */
-  public function getLampBrightnessCommand(bool $initialisation = false): ?cmd
-  {
+  public function getLampBrightnessCommand(bool $initialisation = false): ?cmd {
     // log::add(__CLASS__, 'debug', 'fonction: ' . __FUNCTION__);
 
     $cmd = null;
@@ -1058,7 +1332,7 @@ class naturalLight extends eqLogic
       $cmd = cmd::byId($brightness);
       if ($cmd == null) {
         log::add(__CLASS__, 'error', '  Mauvaise brightness :' . $brightness);
-        throw new Exception('Mauvaise brightness');
+        throw new NaturalLightException('Mauvaise brightness');
       } else {
         log::add(__CLASS__, 'info', 'lampe: ' . $cmd->getEqLogic()->getHumanName() . '[' . $cmd->getName() . ']');
 
@@ -1067,13 +1341,13 @@ class naturalLight extends eqLogic
         if ($genericType != 'LIGHT_SLIDER') {
           log::add(__CLASS__, 'debug', '  getGenericType: ' . $genericType);
           log::add(__CLASS__, 'warning', '  Mauvais type générique pour la commande : brightness');
-          //throw new Exception('Mauvaise commande pour la lampe : brightness');
+          //throw new NaturalLightException('Mauvaise commande pour la lampe : brightness');
         }
       }
     } else {
       if (!$initialisation) {
         log::add(__CLASS__, 'error', '  brightness non renseigné');
-        throw new Exception('brightness non renseigné');
+        throw new NaturalLightException('brightness non renseigné');
       }
     }
 
@@ -1085,27 +1359,27 @@ class naturalLight extends eqLogic
    * allumée 1 ou On
    * Eteint 0 ou Off
    */
-  private function getLampState(): bool
-  {
+  private function getLampState(): bool {
     // Obtenir état de la lampe
     $state = false;
-    $lamp_state = $this->getConfiguration('lamp_state');
-    $lamp_state = str_replace('#', '', $lamp_state);
-    if ($lamp_state != '') {
-      $cmd = cmd::byId($lamp_state);
-      if ($cmd == null) {
-        log::add(__CLASS__, 'error', ' Mauvaise lamp_state :' . $lamp_state);
-        throw new Exception('Mauvaise lamp_state');
-      } else {
-        $state = $cmd->execCmd();
+    $cmd = $this->getStateInfoCmd();
+    //$lamp_state = $this->getConfiguration('lamp_state');
+    //$lamp_state = str_replace('#', '', $lamp_state);
+    //if ($lamp_state != '') {
+    //  $cmd = cmd::byId($lamp_state);
+    //  if ($cmd == null) {
+    //    log::add(__CLASS__, 'error', ' Mauvaise lamp_state :' . $lamp_state);
+    //    throw new Exception('Mauvaise lamp_state');
+    //  } else {
+    $state = $cmd->execCmd();
         log::add(__CLASS__, 'debug', '  lamp_state: ' . $cmd->getEqLogic()->getHumanName() . '[' . $cmd->getName() . ']:' . $state);
         if (is_numeric($state)) {
           log::add(__CLASS__, 'debug', '  lamp_state: bool');
           $state = boolval($state);
-        } else  if (strcasecmp('on', $state) === 0) {
+        } elseif (strcasecmp('on', $state) === 0) {
           log::add(__CLASS__, 'debug', '  lamp_state: on');
           $state = true;
-        } else  if (strcasecmp('off', $state) === 0) {
+        } elseif (strcasecmp('off', $state) === 0) {
           log::add(__CLASS__, 'debug', '  lamp_state: off');
           $state = false;
         } else {
@@ -1113,11 +1387,11 @@ class naturalLight extends eqLogic
           $state = false;
         }
         log::add(__CLASS__, 'debug', '  lamp_state est donc: ' . ($state ? 'true' : 'false'));
-      }
-    } else {
-      log::add(__CLASS__, 'error', ' lamp_state non renseigné');
-      throw new Exception('lamp_state non renseigné');
-    }
+    //  }
+    //} else {
+    //  log::add(__CLASS__, 'error', ' lamp_state non renseigné');
+    //  throw new Exception('lamp_state non renseigné');
+    //}
 
     return $state;
   }
@@ -1125,8 +1399,7 @@ class naturalLight extends eqLogic
   /*     * **********************Getteur Setteur*************************** */
 }
 
-class naturalLightCmd extends cmd
-{
+class naturalLightCmd extends cmd {
   /*     * *************************Attributs****************************** */
 
   /*
@@ -1141,20 +1414,27 @@ class naturalLightCmd extends cmd
   /*
   * Permet d'empêcher la suppression des commandes même si elles ne sont pas dans la nouvelle configuration de l'équipement envoyé en JS
     */
-  public function dontRemoveCmd()
-  {
+  public function dontRemoveCmd(): bool {
     return true;
   }
 
   // Exécution d'une commande
-  public function execute($_options = array())
-  {
+  public function execute($_options = array()): void {
     log::add('naturalLight', 'info', '*** ' . __FUNCTION__ . ' ***');
 
+    $eqlogic = $this->getEqLogic();
     if ($this->getLogicalId() == 'refresh') {
-      $eqlogic = $this->getEqLogic(); //récupère l'éqlogic de la commande $this
       log::add('naturalLight', 'info', ' > refresh sur ' . $eqlogic->getHumanName());
       $eqlogic->computeLamp();
+    } elseif ($this->getLogicalId() == 'resume') {
+      log::add('naturalLight', 'info', ' > reprise de l’automatisation sur ' . $eqlogic->getHumanName());
+      foreach (array('brightness_auto', 'temperature_auto') as $logicalId) {
+        $autoCmd = $eqlogic->getCmd(null, $logicalId);
+        if (is_object($autoCmd)) {
+          $autoCmd->event(1);
+        }
+      }
+      $eqlogic->computeLamp(null, null, true);
     }
   }
 
