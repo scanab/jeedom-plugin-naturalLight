@@ -14,6 +14,10 @@ A noter : la lumière froide de nos lampes LED peut perturber le sommeil.
 
 La configuration est simple.
 
+Dans **Plugins → Gestion des plugins → Natural Light**, la section **Configuration** affiche le numéro de version du plugin, suivi de **(beta)** pour les installations bêta.
+
+Le [journal des versions](docs/fr_FR/changelog.md) est commun aux installations stables et bêta.
+
 ## Emplacement
 
 Le plugin s'adapte à l'emplacement de Jeedom.
