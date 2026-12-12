@@ -1,6 +1,7 @@
 {
 	"id" : "naturalLight",
 	"name" : "Natural Light",
+	"pluginVersion" : "1.0.0",
 	"description" : {
 		"fr_FR": "plugins naturalLight pour Jeedom. Permet de moduler la luminosité et la couleur de la lumière en fonction de l'heure et de a position du soleil (adaptive lighting)"
 	},
@@ -13,8 +14,6 @@
 	"maxDependancyInstallTime" : 0,
 	"changelog" : "https://scanab.github.io/jeedom-plugin-naturalLight/#language#/changelog",
 	"documentation" : "https://scanab.github.io/jeedom-plugin-naturalLight/#language#/",
-	"changelog_beta" : "https://scanab.github.io/jeedom-plugin-naturalLight/#language#/changelog_beta",
-	"documentation_beta" : "https://scanab.github.io/jeedom-plugin-naturalLight/#language#/",
    
 	"language": [
 		"fr_FR"
